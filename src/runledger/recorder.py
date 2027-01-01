@@ -1,4 +1,12 @@
-"""Capture a command as observable ledger events."""
+"""Capture a command as observable ledger events.
+
+This is the non-interactive execution path: the command runs with stdin
+closed and its output captured rather than streamed to a terminal (see
+:mod:`runledger.pty` for the interactive variant). Every run produces a
+``command.started`` / ``command.completed`` event pair in the ledger, with
+the captured output stored as redacted artifacts, so a finished run can be
+audited after the fact without re-running anything.
+"""
 
 from __future__ import annotations
 
@@ -14,11 +22,56 @@ from .redact import redact, redact_argv
 
 
 class CommandRecorder:
+    """Run commands and record each one in a :class:`~runledger.ledger.Ledger`.
+
+    A recorder is bound to one ledger and one working directory; it holds no
+    per-command state, so a single instance can record any number of
+    commands sequentially into the same run.
+    """
+
     def __init__(self, ledger: Ledger, *, cwd: Path | None = None):
+        """Bind to ``ledger``, running commands in ``cwd``.
+
+        ``cwd`` defaults to the process working directory at construction
+        time (not at each :meth:`run` call), so later ``chdir`` calls by the
+        caller do not silently move where recorded commands execute.
+        """
         self.ledger = ledger
         self.cwd = cwd or Path.cwd()
 
     def run(self, argv: Sequence[str], *, timeout: float | None = None) -> int:
+        """Execute ``argv``, record it in the ledger, and return its exit code.
+
+        ``argv`` must be an argument array, never a shell string: a string or
+        an empty sequence raises :class:`ValueError` before anything is
+        recorded or executed, so no shell interpretation ever happens. The
+        raw argv is what actually executes; only a redacted copy
+        (:func:`~runledger.redact.redact_argv`) is written to the ledger,
+        alongside ``command_sha256`` — the SHA-256 of the NUL-joined raw
+        argv — which lets a reader confirm the exact command that ran
+        without the ledger storing secret argument values.
+
+        A ``command.started`` event is appended before the process launches,
+        so even a command that hangs or kills the recorder leaves evidence
+        that it began. The child gets stdin from ``DEVNULL`` and captured
+        stdout/stderr, decoded as UTF-8 with replacement characters for
+        invalid bytes. Non-zero exits are data, not errors: they are
+        recorded and returned, never raised. Two failure modes are mapped to
+        conventional exit codes instead of propagating: a ``timeout``
+        (seconds, ``None`` for no limit) expiry yields 124 with
+        ``timed_out`` set and a marker appended to stderr, and an
+        :class:`OSError` while starting the process (e.g. a missing
+        executable) yields 127 with the OS error as stderr.
+
+        Captured output is redacted before it touches disk and stored as
+        ``stdout-<seq>.txt`` / ``stderr-<seq>.txt`` artifacts keyed by the
+        started event's sequence number; the closing ``command.completed``
+        event carries the exit code, monotonic-clock duration, artifact
+        metadata, and the total redaction count across argv and both
+        streams. Failures of the ledger itself (e.g. an unwritable run
+        directory) do propagate — a command that cannot be recorded is not
+        silently run.
+        """
         if isinstance(argv, str) or not argv:
             raise ValueError("a command is required as an argument array, not a shell string")
         raw_argv = list(argv)
